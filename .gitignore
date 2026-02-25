@@ -1,0 +1,17 @@
+.env
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+.venv/
+venv/
+dist/
+build/
+*.egg-info/
+work/*
+!work/.gitkeep
+output/*
+!output/.gitkeep
+input/*
+!input/.gitkeep
