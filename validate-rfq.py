@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import argparse
-import csv
 import json
 import os
 import re
@@ -13,11 +12,11 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from anthropic import Anthropic
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
 from openpyxl import load_workbook
-from pypdf import PdfReader
 
 
 PDF_EXTENSIONS = {".pdf"}
@@ -25,15 +24,11 @@ EXCEL_EXTENSIONS = {".xlsx", ".xlsm", ".xltx", ".xltm"}
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
 TEXT_EXTENSIONS = {".txt", ".md", ".csv", ".json", ".xml"}
 
-CSV_COLUMNS = [
-    "primary_part",
-    "secondary_part",
-    "third_child_part",
-    "drawing_files",
-    "standards",
-    "missing_parts",
-    "notes",
-]
+DEFAULT_GEMINI_MODEL = "gemini-2.5-pro"
+DEFAULT_ANTHROPIC_MODEL = "claude-sonnet-4-20250514"
+DEFAULT_GEMINI_MAX_OUTPUT_TOKENS = 16384
+DEFAULT_ANTHROPIC_AGENT_MAX_TOKENS = 16000
+DEFAULT_ANTHROPIC_AGENT_THINKING_BUDGET = 12000
 
 
 # Small helper to keep runtime progress logs consistent and readable.
@@ -42,9 +37,24 @@ def log_step(stage: str, message: str) -> None:
     print(f"[{stamp}] [{stage}] {message}", flush=True)
 
 
+def read_int_env(name: str, default: int, minimum: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        log_step("CONFIG", f"Invalid {name}={raw!r}; using default {default}")
+        return default
+    if value < minimum:
+        log_step("CONFIG", f"{name} below minimum ({minimum}); using default {default}")
+        return default
+    return value
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Validate RFQ zip and generate one CSV with part hierarchy."
+        description="Validate RFQ zip and generate one Markdown report with part hierarchy."
     )
     parser.add_argument(
         "zip_file",
@@ -52,12 +62,20 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--output",
-        help="Output CSV path. Default: output/<zip_name>_parts.csv",
+        help="Output Markdown path. Default: output/<zip_name>_parts.md",
     )
     parser.add_argument(
         "--model",
         default=None,
-        help="Gemini model override. Default uses GEMINI_MODEL or gemini-2.5-pro.",
+        help=f"Gemini model override. Default uses GEMINI_MODEL or {DEFAULT_GEMINI_MODEL}.",
+    )
+    parser.add_argument(
+        "--agent-model",
+        default=None,
+        help=(
+            "Anthropic model override for the main agent loop. "
+            f"Default uses ANTHROPIC_MODEL or {DEFAULT_ANTHROPIC_MODEL}."
+        ),
     )
     parser.add_argument(
         "--max-files",
@@ -169,16 +187,29 @@ def clip_text(text: str, max_chars: int = 8000) -> str:
     return compact[:max_chars]
 
 
-def extract_pdf_text(file_path: Path) -> str:
-    reader = PdfReader(str(file_path))
-    chunks: list[str] = []
-    for page in reader.pages[:20]:
-        page_text = page.extract_text() or ""
-        if page_text.strip():
-            chunks.append(page_text)
-        if sum(len(c) for c in chunks) > 24000:
-            break
-    return clip_text("\n".join(chunks))
+def extract_pdf_text(
+    file_path: Path,
+    client: genai.Client,
+    model: str,
+    max_output_tokens: int,
+) -> str:
+    prompt = (
+        "Read this manufacturing PDF and return only concise plain text clues: "
+        "part numbers, subpart numbers, drawing references, standards, and raw material details."
+    )
+    part = types.Part.from_bytes(
+        data=file_path.read_bytes(),
+        mime_type="application/pdf",
+    )
+    response = client.models.generate_content(
+        model=model,
+        contents=[prompt, part],
+        config=types.GenerateContentConfig(
+            temperature=1,
+            max_output_tokens=max_output_tokens,
+        ),
+    )
+    return clip_text(response.text or "")
 
 
 def extract_excel_text(file_path: Path) -> str:
@@ -213,7 +244,12 @@ def image_mime(ext: str) -> str:
     return mapping.get(ext, "image/png")
 
 
-def extract_image_text(file_path: Path, client: genai.Client, model: str) -> str:
+def extract_image_text(
+    file_path: Path,
+    client: genai.Client,
+    model: str,
+    max_output_tokens: int,
+) -> str:
     prompt = (
         "Read this manufacturing drawing image and return only concise plain text clues: "
         "part numbers, subpart numbers, drawing references, standards, and raw material details."
@@ -225,7 +261,10 @@ def extract_image_text(file_path: Path, client: genai.Client, model: str) -> str
     response = client.models.generate_content(
         model=model,
         contents=[prompt, part],
-        config=types.GenerateContentConfig(temperature=0),
+        config=types.GenerateContentConfig(
+            temperature=1,
+            max_output_tokens=max_output_tokens,
+        ),
     )
     return clip_text(response.text or "")
 
@@ -237,20 +276,35 @@ def extract_part_candidates(text: str, file_name: str) -> list[str]:
     return sorted(found)[:20]
 
 
-def tool_check_file(file_path: Path, client: genai.Client, model: str) -> dict[str, Any]:
+def tool_check_file(
+    file_path: Path,
+    client: genai.Client,
+    model: str,
+    max_output_tokens: int,
+) -> dict[str, Any]:
     ext = file_path.suffix.lower()
     text = ""
     file_kind = "other"
     try:
         if ext in PDF_EXTENSIONS:
             file_kind = "pdf"
-            text = extract_pdf_text(file_path)
+            text = extract_pdf_text(
+                file_path=file_path,
+                client=client,
+                model=model,
+                max_output_tokens=max_output_tokens,
+            )
         elif ext in EXCEL_EXTENSIONS:
             file_kind = "excel"
             text = extract_excel_text(file_path)
         elif ext in IMAGE_EXTENSIONS:
             file_kind = "image"
-            text = extract_image_text(file_path, client, model)
+            text = extract_image_text(
+                file_path=file_path,
+                client=client,
+                model=model,
+                max_output_tokens=max_output_tokens,
+            )
         elif ext in TEXT_EXTENSIONS:
             file_kind = "text"
             text = extract_text_file(file_path)
@@ -264,52 +318,20 @@ def tool_check_file(file_path: Path, client: genai.Client, model: str) -> dict[s
     }
 
 
-def build_manifest(
-    extracted_root: Path,
-    client: genai.Client,
-    model: str,
-    max_files: int,
-) -> list[dict[str, Any]]:
-    manifest: list[dict[str, Any]] = []
-    total_chars = 0
-    char_budget = 250000
-    supported = (
-        PDF_EXTENSIONS | EXCEL_EXTENSIONS | IMAGE_EXTENSIONS | TEXT_EXTENSIONS
-    )
-    files = walk_files_with_tools(extracted_root)
-    log_step("SCAN", f"Discovered {len(files)} total files in extracted workspace")
-    for file_path in files:
-        if len(manifest) >= max_files:
-            log_step("SCAN", f"Reached max file limit: {max_files}")
-            break
-        if file_path.suffix.lower() not in supported:
-            continue
-        rel = to_relative(file_path, extracted_root)
-        log_step("CHECK", f"Reading file {len(manifest) + 1}: {rel}")
-        checked = tool_check_file(file_path, client, model)
-        total_chars += len(checked["text"])
-        if total_chars > char_budget:
-            log_step("SCAN", f"Reached text budget: {char_budget} chars")
-            break
-        manifest.append(
-            {
-                "relative_path": rel,
-                "file_name": file_path.name,
-                "kind": checked["kind"],
-                "part_candidates": checked["part_candidates"],
-                "text_excerpt": checked["text"],
-            }
-        )
-    log_step("SCAN", f"Manifest build complete. Files analyzed: {len(manifest)}")
-    return manifest
-
-
 def strip_code_fences(text: str) -> str:
     cleaned = text.strip()
     if cleaned.startswith("```"):
         cleaned = re.sub(r"^```[a-zA-Z0-9_-]*\s*", "", cleaned)
         cleaned = re.sub(r"\s*```$", "", cleaned)
     return cleaned.strip()
+
+
+def extract_anthropic_text(response: Any) -> str:
+    chunks: list[str] = []
+    for block in getattr(response, "content", []):
+        if getattr(block, "type", "") == "text":
+            chunks.append(getattr(block, "text", ""))
+    return "\n".join(chunks).strip()
 
 
 def parse_json_response(text: str) -> dict[str, Any]:
@@ -345,11 +367,36 @@ def normalize_list(value: Any) -> list[str]:
     return out
 
 
+def looks_like_raw_material(value: str) -> bool:
+    text = value.strip().lower()
+    if not text:
+        return False
+    return (
+        text.startswith("raw material")
+        or text.startswith("material:")
+        or text.startswith("raw-material")
+    )
+
+
+def normalize_part_key(value: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", value.strip().lower())
+
+
 def normalize_row(raw: dict[str, Any]) -> dict[str, Any]:
+    secondary_part = str(raw.get("secondary_part", "")).strip()
+    third_child_part = str(raw.get("third_child_part", "")).strip()
+    raw_materials = normalize_list(raw.get("raw_materials"))
+    if secondary_part and looks_like_raw_material(secondary_part):
+        raw_materials = normalize_list(raw_materials + [secondary_part])
+        secondary_part = ""
+    if third_child_part and looks_like_raw_material(third_child_part):
+        raw_materials = normalize_list(raw_materials + [third_child_part])
+        third_child_part = ""
     return {
         "primary_part": str(raw.get("primary_part", "")).strip(),
-        "secondary_part": str(raw.get("secondary_part", "")).strip(),
-        "third_child_part": str(raw.get("third_child_part", "")).strip(),
+        "secondary_part": secondary_part,
+        "third_child_part": third_child_part,
+        "raw_materials": raw_materials,
         "drawing_files": normalize_list(raw.get("drawing_files")),
         "standards": normalize_list(raw.get("standards")),
         "missing_parts": normalize_list(raw.get("missing_parts")),
@@ -360,9 +407,9 @@ def normalize_row(raw: dict[str, Any]) -> dict[str, Any]:
 def tool_store_part(store: dict[str, dict[str, Any]], row: dict[str, Any]) -> None:
     key = "||".join(
         [
-            row["primary_part"].lower(),
-            row["secondary_part"].lower(),
-            row["third_child_part"].lower(),
+            normalize_part_key(row["primary_part"]),
+            normalize_part_key(row["secondary_part"]),
+            normalize_part_key(row["third_child_part"]),
         ]
     )
     if key not in store:
@@ -370,68 +417,129 @@ def tool_store_part(store: dict[str, dict[str, Any]], row: dict[str, Any]) -> No
             "primary_part": row["primary_part"],
             "secondary_part": row["secondary_part"],
             "third_child_part": row["third_child_part"],
+            "raw_materials": [],
             "drawing_files": [],
             "standards": [],
             "missing_parts": [],
             "notes": row["notes"],
         }
     target = store[key]
-    for list_field in ["drawing_files", "standards", "missing_parts"]:
+    for scalar_field in ["primary_part", "secondary_part", "third_child_part"]:
+        if not target[scalar_field] and row[scalar_field]:
+            target[scalar_field] = row[scalar_field]
+    for list_field in ["raw_materials", "drawing_files", "standards", "missing_parts"]:
         target[list_field] = normalize_list(target[list_field] + row[list_field])
-    if row["notes"] and row["notes"] not in target["notes"]:
+    if row["notes"] and row["notes"].lower() not in target["notes"].lower():
         target["notes"] = "; ".join(
             x for x in [target["notes"].strip(), row["notes"].strip()] if x
         )
 
 
-def run_main_prompt(
-    client: genai.Client,
-    model: str,
-    prompt_text: str,
-    rfq_zip_name: str,
-    manifest: list[dict[str, Any]],
-) -> list[dict[str, Any]]:
-    payload = {
-        "rfq_zip_name": rfq_zip_name,
-        "max_hierarchy_depth": 3,
-        "files": manifest,
-    }
-    full_prompt = (
-        prompt_text.strip()
-        + "\n\nInput JSON:\n"
-        + json.dumps(payload, indent=2, ensure_ascii=False)
-    )
-    response = client.models.generate_content(
-        model=model,
-        contents=full_prompt,
-        config=types.GenerateContentConfig(temperature=0),
-    )
-    log_step("LLM", "Gemini response received for hierarchy extraction")
-    parsed = parse_json_response(response.text or "{}")
-    rows = parsed.get("rows", [])
-    if not isinstance(rows, list):
-        return []
-    return [normalize_row(r) for r in rows if isinstance(r, dict)]
+def format_rows_text(rows: list[dict[str, Any]], rfq_zip_name: str) -> str:
+    def join_csv(values: list[str]) -> str:
+        return ", ".join(values) if values else "none"
 
+    def join_semicolon(values: list[str]) -> str:
+        return "; ".join(values) if values else "none"
 
-def write_csv(rows: list[dict[str, Any]], output_csv: Path) -> None:
-    output_csv.parent.mkdir(parents=True, exist_ok=True)
-    log_step("OUTPUT", f"Writing CSV to: {output_csv}")
-    with output_csv.open("w", encoding="utf-8", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=CSV_COLUMNS)
-        writer.writeheader()
-        for row in rows:
-            writer.writerow(
-                {
-                    "primary_part": row["primary_part"],
-                    "secondary_part": row["secondary_part"],
-                    "third_child_part": row["third_child_part"],
-                    "drawing_files": " | ".join(row["drawing_files"]),
-                    "standards": " | ".join(row["standards"]),
-                    "missing_parts": " | ".join(row["missing_parts"]),
-                    "notes": row["notes"],
+    part_tree: dict[str, dict[str, set[str]]] = {}
+    findings: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        primary = row["primary_part"].strip()
+        secondary = row["secondary_part"].strip()
+        third = row["third_child_part"].strip()
+        raw_materials = row["raw_materials"]
+
+        if primary:
+            part_tree.setdefault(primary, {})
+            if secondary:
+                part_tree[primary].setdefault(secondary, set())
+                if third:
+                    part_tree[primary][secondary].add(third)
+
+        notes_parts: list[str] = []
+        if row["notes"]:
+            notes_parts.append(row["notes"])
+        if raw_materials:
+            notes_parts.append(f"Raw materials: {join_csv(raw_materials)}")
+        note_text = "; ".join(notes_parts).strip()
+
+        for part in [primary, secondary, third]:
+            if not part:
+                continue
+            key = normalize_part_key(part) or part.lower()
+            if key not in findings:
+                findings[key] = {
+                    "part": part,
+                    "drawings": [],
+                    "standards": [],
+                    "missing": [],
+                    "notes": [],
                 }
-            )
+            target = findings[key]
+            target["drawings"] = normalize_list(target["drawings"] + row["drawing_files"])
+            target["standards"] = normalize_list(target["standards"] + row["standards"])
+            target["missing"] = normalize_list(target["missing"] + row["missing_parts"])
+            if note_text and note_text.lower() not in [x.lower() for x in target["notes"]]:
+                target["notes"].append(note_text)
+
+    lines = [f"PACKAGE: {rfq_zip_name}", "", "PART TREE", "---------"]
+    if not part_tree:
+        lines.append("none")
+    else:
+        for primary in sorted(part_tree.keys(), key=str.lower):
+            lines.append(primary)
+            for secondary in sorted(part_tree[primary].keys(), key=str.lower):
+                lines.append(f"  {secondary}")
+                for third in sorted(part_tree[primary][secondary], key=str.lower):
+                    lines.append(f"    {third}")
+
+    lines.extend(["", "FINDINGS", "--------"])
+    if not findings:
+        lines.extend(
+            [
+                "PART: none",
+                "DRAWINGS: none",
+                "STANDARDS: none",
+                "MISSING: none",
+                "NOTES: none",
+            ]
+        )
+    else:
+        finding_rows = sorted(findings.values(), key=lambda x: x["part"].lower())
+        for item in finding_rows:
+            lines.append(f"PART: {item['part']}")
+            lines.append(f"DRAWINGS: {join_csv(item['drawings'])}")
+            lines.append(f"STANDARDS: {join_csv(item['standards'])}")
+            lines.append(f"MISSING: {join_semicolon(item['missing'])}")
+            lines.append(f"NOTES: {join_semicolon(item['notes'])}")
+            lines.append("")
+
+    finding_rows = sorted(findings.values(), key=lambda x: x["part"].lower())
+    total_parts = len(finding_rows)
+    with_drawings = sum(1 for item in finding_rows if item["drawings"])
+    no_match_parts = [item["part"] for item in finding_rows if not item["drawings"]]
+    missing_standards = [item["part"] for item in finding_rows if not item["standards"]]
+
+    lines.extend(
+        [
+            "SUMMARY",
+            "-------",
+            f"Total parts: {total_parts}",
+            f"Parts with drawings found: {with_drawings} of {total_parts}",
+            f"Parts with no match: {join_csv(no_match_parts)}",
+            f"Missing standards: {join_csv(missing_standards)}",
+            "",
+        ]
+    )
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def write_md_report(rows: list[dict[str, Any]], output_md: Path, rfq_zip_name: str) -> None:
+    output_md.parent.mkdir(parents=True, exist_ok=True)
+    log_step("OUTPUT", f"Writing Markdown report to: {output_md}")
+    text = format_rows_text(rows, rfq_zip_name)
+    output_md.write_text(text, encoding="utf-8")
 
 
 def resolve_zip_path(repo_root: Path, zip_arg: str) -> Path:
@@ -477,10 +585,16 @@ def agent_read_file(
     file_path: Path,
     extracted_root: Path,
     prompt: str,
-    client: genai.Client,
-    model: str,
+    gemini_client: genai.Client,
+    gemini_model: str,
+    gemini_max_output_tokens: int,
 ) -> dict[str, Any]:
-    checked = tool_check_file(file_path, client, model)
+    checked = tool_check_file(
+        file_path=file_path,
+        client=gemini_client,
+        model=gemini_model,
+        max_output_tokens=gemini_max_output_tokens,
+    )
     answer = ""
     if prompt.strip():
         qa_prompt = (
@@ -492,10 +606,13 @@ def agent_read_file(
             f"Text excerpt:\n{checked['text']}\n\n"
             "Return concise factual text only. If not found, return NOT FOUND."
         )
-        qa_response = client.models.generate_content(
-            model=model,
+        qa_response = gemini_client.models.generate_content(
+            model=gemini_model,
             contents=qa_prompt,
-            config=types.GenerateContentConfig(temperature=0),
+            config=types.GenerateContentConfig(
+                temperature=1,
+                max_output_tokens=gemini_max_output_tokens,
+            ),
         )
         answer = clip_text(qa_response.text or "", 1200)
     return {
@@ -513,8 +630,9 @@ def execute_agent_action(
     action: dict[str, Any],
     extracted_root: Path,
     cwd: Path,
-    client: genai.Client,
-    model: str,
+    gemini_client: genai.Client,
+    gemini_model: str,
+    gemini_max_output_tokens: int,
     store: dict[str, dict[str, Any]],
 ) -> tuple[dict[str, Any], Path, bool]:
     action_name = str(action.get("action", "")).strip()
@@ -558,8 +676,9 @@ def execute_agent_action(
             file_path=target,
             extracted_root=extracted_root,
             prompt=str(action.get("prompt", "")),
-            client=client,
-            model=model,
+            gemini_client=gemini_client,
+            gemini_model=gemini_model,
+            gemini_max_output_tokens=gemini_max_output_tokens,
         )
         return result, cwd, False
 
@@ -596,24 +715,16 @@ def execute_agent_action(
     raise ValueError(f"Unsupported action: {action_name}")
 
 
-def render_agent_wrapper_prompt(
-    template_text: str,
-    prompt_text: str,
-    total_files: int,
-    preview_text: str,
-) -> str:
-    rendered = template_text.replace("{{PROMPT_TEXT}}", prompt_text)
-    rendered = rendered.replace("{{TOTAL_FILES}}", str(total_files))
-    rendered = rendered.replace("{{FILE_PREVIEW}}", preview_text)
-    return rendered
-
-
 def run_agent_loop(
     *,
-    client: genai.Client,
-    model: str,
+    anthropic_client: Anthropic,
+    agent_model: str,
+    anthropic_agent_max_tokens: int,
+    anthropic_agent_thinking_budget: int,
+    gemini_client: genai.Client,
+    gemini_model: str,
+    gemini_max_output_tokens: int,
     prompt_text: str,
-    agent_wrapper_template: str,
     extracted_root: Path,
     max_tool_calls: int,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -628,11 +739,13 @@ def run_agent_loop(
     if len(all_files) > 500:
         preview_text += f"\n... (truncated {len(all_files) - 500} more files)"
 
-    base_prompt = render_agent_wrapper_prompt(
-        template_text=agent_wrapper_template,
-        prompt_text=prompt_text,
-        total_files=len(all_files),
-        preview_text=preview_text,
+    base_prompt = (
+        prompt_text.strip()
+        + "\n\nWorkspace summary:\n"
+        + f"- Total files: {len(all_files)}\n"
+        + "- Initial cwd: .\n"
+        + "- File preview:\n"
+        + preview_text
     )
 
     for iteration in range(1, max_tool_calls + 1):
@@ -644,14 +757,19 @@ def run_agent_loop(
             + recent_history
             + "\n\nReturn next action JSON only."
         )
-        response = client.models.generate_content(
-            model=model,
-            contents=loop_prompt,
-            config=types.GenerateContentConfig(temperature=0),
+        response = anthropic_client.messages.create(
+            model=agent_model,
+            temperature=1,
+            max_tokens=anthropic_agent_max_tokens,
+            thinking={
+                "type": "enabled",
+                "budget_tokens": anthropic_agent_thinking_budget,
+            },
+            messages=[{"role": "user", "content": loop_prompt}],
         )
-        response_text = response.text or ""
+        response_text = extract_anthropic_text(response)
         model_text_preview = clip_text(response_text, 1400)
-        log_step("LLM_TEXT", f"Model response: {model_text_preview}")
+        log_step("LLM_TEXT", f"Agent response: {model_text_preview}")
         try:
             action = parse_json_response(response_text)
             if not isinstance(action, dict):
@@ -684,8 +802,9 @@ def run_agent_loop(
                 action=action,
                 extracted_root=extracted_root,
                 cwd=cwd,
-                client=client,
-                model=model,
+                gemini_client=gemini_client,
+                gemini_model=gemini_model,
+                gemini_max_output_tokens=gemini_max_output_tokens,
                 store=store,
             )
             action_name = str(action.get("action", ""))
@@ -738,13 +857,53 @@ def main() -> int:
     load_dotenv(repo_root / ".env")
     log_step("START", "RFQ validation pipeline started")
 
-    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
-    if not api_key:
+    gemini_api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not gemini_api_key:
         print("Missing GEMINI_API_KEY in .env", file=sys.stderr)
         return 1
 
-    model = args.model or os.environ.get("GEMINI_MODEL", "gemini-2.5-pro")
-    log_step("CONFIG", f"Using Gemini model: {model}")
+    anthropic_api_key = os.environ.get("ANTHROPIC_API_KEY", "").strip()
+    if not anthropic_api_key:
+        print("Missing ANTHROPIC_API_KEY in .env", file=sys.stderr)
+        return 1
+
+    gemini_model = args.model or os.environ.get("GEMINI_MODEL", DEFAULT_GEMINI_MODEL)
+    agent_model = args.agent_model or os.environ.get(
+        "ANTHROPIC_MODEL", DEFAULT_ANTHROPIC_MODEL
+    )
+    gemini_max_output_tokens = read_int_env(
+        "GEMINI_MAX_OUTPUT_TOKENS",
+        default=DEFAULT_GEMINI_MAX_OUTPUT_TOKENS,
+        minimum=256,
+    )
+    anthropic_agent_max_tokens = read_int_env(
+        "ANTHROPIC_AGENT_MAX_TOKENS",
+        default=DEFAULT_ANTHROPIC_AGENT_MAX_TOKENS,
+        minimum=2048,
+    )
+    anthropic_agent_thinking_budget = read_int_env(
+        "ANTHROPIC_AGENT_THINKING_BUDGET",
+        default=DEFAULT_ANTHROPIC_AGENT_THINKING_BUDGET,
+        minimum=1024,
+    )
+    if anthropic_agent_thinking_budget >= anthropic_agent_max_tokens:
+        adjusted = anthropic_agent_max_tokens - 512
+        anthropic_agent_thinking_budget = max(1024, adjusted)
+        log_step(
+            "CONFIG",
+            (
+                "Adjusted ANTHROPIC_AGENT_THINKING_BUDGET to "
+                f"{anthropic_agent_thinking_budget} (must be < ANTHROPIC_AGENT_MAX_TOKENS)"
+            ),
+        )
+    log_step("CONFIG", f"Using Gemini model (file extraction): {gemini_model}")
+    log_step("CONFIG", f"Using Anthropic model (main agent): {agent_model}")
+    log_step("CONFIG", f"Gemini max output tokens: {gemini_max_output_tokens}")
+    log_step("CONFIG", f"Anthropic max tokens: {anthropic_agent_max_tokens}")
+    log_step(
+        "CONFIG",
+        f"Anthropic thinking enabled with budget: {anthropic_agent_thinking_budget}",
+    )
     zip_path = resolve_zip_path(repo_root, args.zip_file)
     if zip_path.suffix.lower() != ".zip":
         print("Input must be a .zip file", file=sys.stderr)
@@ -756,11 +915,6 @@ def main() -> int:
         print(f"Prompt file missing: {prompt_path}", file=sys.stderr)
         return 1
     log_step("CONFIG", f"Prompt file: {prompt_path}")
-    agent_prompt_path = repo_root / "prompts" / "agent_wrapper_prompt.txt"
-    if not agent_prompt_path.exists():
-        print(f"Agent wrapper prompt missing: {agent_prompt_path}", file=sys.stderr)
-        return 1
-    log_step("CONFIG", f"Agent wrapper prompt file: {agent_prompt_path}")
 
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     work_dir = repo_root / "work" / f"{zip_path.stem}_{timestamp}"
@@ -770,22 +924,26 @@ def main() -> int:
     # Step 1: unzip and expand nested archives.
     extract_zip_recursive(zip_path, extracted_root)
 
-    # Step 2: run Gemini tool-using traversal loop.
-    client = genai.Client(api_key=api_key)
+    # Step 2: run Anthropic main agent loop with Gemini-backed read/extract tools.
+    gemini_client = genai.Client(api_key=gemini_api_key)
+    anthropic_client = Anthropic(api_key=anthropic_api_key)
     prompt_text = prompt_path.read_text(encoding="utf-8")
-    agent_wrapper_template = agent_prompt_path.read_text(encoding="utf-8")
     log_step("LLM", "Starting agentic tool loop")
     try:
         final_rows, traces = run_agent_loop(
-            client=client,
-            model=model,
+            anthropic_client=anthropic_client,
+            agent_model=agent_model,
+            anthropic_agent_max_tokens=anthropic_agent_max_tokens,
+            anthropic_agent_thinking_budget=anthropic_agent_thinking_budget,
+            gemini_client=gemini_client,
+            gemini_model=gemini_model,
+            gemini_max_output_tokens=gemini_max_output_tokens,
             prompt_text=prompt_text,
-            agent_wrapper_template=agent_wrapper_template,
             extracted_root=extracted_root,
             max_tool_calls=args.max_files,
         )
     except Exception as error:
-        print(f"Gemini extraction failed: {error}", file=sys.stderr)
+        print(f"Agent extraction failed: {error}", file=sys.stderr)
         return 1
 
     # Step 3: persist tool-call traces and part rows.
@@ -799,13 +957,13 @@ def main() -> int:
     )
     log_step("OUTPUT", f"Saved parts_store.json ({len(final_rows)} rows)")
 
-    default_output = repo_root / "output" / f"{zip_path.stem}_parts.csv"
-    output_csv = Path(args.output).resolve() if args.output else default_output
-    write_csv(final_rows, output_csv)
+    default_output = repo_root / "output" / f"{zip_path.stem}_parts.md"
+    output_md = Path(args.output).resolve() if args.output else default_output
+    write_md_report(final_rows, output_md, zip_path.name)
 
     log_step("DONE", f"Agent tool calls executed: {len(traces)}")
-    log_step("DONE", f"Rows in CSV: {len(final_rows)}")
-    log_step("DONE", f"Output CSV: {output_csv}")
+    log_step("DONE", f"Rows in Markdown report: {len(final_rows)}")
+    log_step("DONE", f"Output Markdown: {output_md}")
 
     keep_artifacts = os.environ.get("KEEP_WORK_DIR", "false").lower() == "true"
     if not keep_artifacts:

@@ -1,10 +1,11 @@
 [project]
 name = "rfq-zip-validator-py"
 version = "0.1.0"
-description = "Simple RFQ zip validator using Gemini"
+description = "Simple RFQ zip validator using Anthropic agent + Gemini file extraction"
 readme = "README.md"
 requires-python = ">=3.13,<3.14"
 dependencies = [
+  "anthropic>=0.42.0",
   "google-genai>=1.30.0",
   "openpyxl>=3.1.5",
   "pypdf>=5.1.0",
