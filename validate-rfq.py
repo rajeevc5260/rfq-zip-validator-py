@@ -734,18 +734,24 @@ def run_agent_loop(
     history: list[str] = []
 
     all_files = walk_files_with_tools(extracted_root)
-    file_preview = [to_relative(p, extracted_root) for p in all_files[:500]]
-    preview_text = "\n".join(file_preview)
-    if len(all_files) > 500:
-        preview_text += f"\n... (truncated {len(all_files) - 500} more files)"
+    file_structure: list[str] = []
+    seen_paths: set[str] = set()
+    for path_obj in all_files:
+        rel = to_relative(path_obj, extracted_root)
+        if rel in seen_paths:
+            continue
+        seen_paths.add(rel)
+        file_structure.append(rel)
+    file_structure_text = "\n".join(file_structure) if file_structure else "(no files found)"
 
     base_prompt = (
         prompt_text.strip()
         + "\n\nWorkspace summary:\n"
         + f"- Total files: {len(all_files)}\n"
+        + f"- Unique files listed in structure: {len(file_structure)}\n"
         + "- Initial cwd: .\n"
-        + "- File preview:\n"
-        + preview_text
+        + "- Full file structure (provided once, deduplicated):\n"
+        + file_structure_text
     )
 
     for iteration in range(1, max_tool_calls + 1):

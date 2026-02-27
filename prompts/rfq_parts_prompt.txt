@@ -20,6 +20,8 @@ WORKFLOW (strict order)
 
 1) ORIENT / TRAVERSE
 - Start at root.
+- First use the provided full file structure snapshot in the prompt for navigation context.
+- The full file structure is provided once and deduplicated; do not request/replicate full structure again.
 - Use ls to inspect folders/files.
 - Use cd only when needed.
 - Do not scan everything blindly.
